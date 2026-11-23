@@ -65,7 +65,8 @@ public class DebateController {
             rounds = 3;
         }
 
-        String tempId = UUID.randomUUID().toString().substring(0, 8);
+        // 使用完整 UUID，避免短 ID 在长期运行或并发场景下发生碰撞并串用记忆。
+        String tempId = UUID.randomUUID().toString();
 
         Sinks.Many<DebateEvent> sink = orchestrator.createSink(tempId);
         orchestrator.startDebate(tempId, topic, rounds);
@@ -75,7 +76,7 @@ public class DebateController {
                         .event(event.type())
                         .data(toJson(event))
                         .build())
-                .doOnTerminate(() -> orchestrator.removeSink(tempId));
+                .doFinally(signalType -> orchestrator.removeSink(tempId));
     }
 
     @PostMapping("/{tempId}/vote")

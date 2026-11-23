@@ -2,6 +2,8 @@ package org.example.aihelper.debate.orchestrator;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.SystemMessage;
 import dev.langchain4j.data.message.UserMessage;
@@ -10,16 +12,20 @@ import dev.langchain4j.model.chat.response.ChatResponse;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.example.aihelper.debate.agent.DebateAgent;
+import org.example.aihelper.debate.agent.DebateMemoryStore;
 import org.example.aihelper.debate.mapper.DebateRecordMapper;
 import org.example.aihelper.debate.model.DebateRecord;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Sinks;
 
+import java.time.Duration;
 import java.util.List;
-import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * 辩论编排器 —— 整个辩论系统的"指挥家"。
@@ -30,11 +36,11 @@ import java.util.concurrent.ConcurrentHashMap;
  * 3. 辩论结束后调用 AI 归纳双方论点
  * 4. 用户投票后写入 MySQL
  * <p>
- * 两个 ConcurrentHashMap 的作用：
- * - sinks:        tempId → SSE 水龙头。后台线程往里灌数据，前端水管另一头实时收到
- * - pendingDebates: tempId → 暂存的归纳结果。辩论结束暂存，用户投票时取出 + 入库
+ * 两类运行时状态：
+ * - sinks: tempId → SSE 水龙头，使用 ConcurrentHashMap 支持跨线程读写
+ * - pendingDebates: tempId → 待投票归纳结果，使用 Caffeine 限制容量并自动过期
  * <p>
- * 为什么用 ConcurrentHashMap？
+ * sinks 为什么用 ConcurrentHashMap？
  * 后台辩论线程 和 用户投票的 HTTP 线程 可能同时操作同一个 Map，
  * 普通 HashMap 并发读写会出问题，ConcurrentHashMap 线程安全。
  */
@@ -55,16 +61,31 @@ public class DebateOrchestrator {
     @Resource(name = "MyqwenChatModel")
     private ChatModel chatModel;
 
+    @Resource
+    private DebateMemoryStore debateMemoryStore;
+
+    @Resource(name = "debateTaskExecutor")
+    private Executor debateTaskExecutor;
+
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     /** tempId → SSE 水龙头。前端通过 Flux 从水龙头接数据 */
     private final ConcurrentHashMap<String, Sinks.Many<DebateEvent>> sinks = new ConcurrentHashMap<>();
 
-    /** tempId → 辩论结束后暂存的归纳结果。用户投票时取出入库，不投票就丢弃 */
-    private final ConcurrentHashMap<String, PendingDebate> pendingDebates = new ConcurrentHashMap<>();
+    /** tempId → 辩论结束后暂存的归纳结果；超过 TTL 未投票会自动释放。 */
+    private final Cache<String, PendingDebate> pendingDebates;
 
     /** 内存暂存的辩论归纳结果 */
     private record PendingDebate(String topic, int totalRounds, String proSummary, String conSummary) {
+    }
+
+    public DebateOrchestrator(
+            @Value("${debate.pending.max-size:1000}") long pendingMaxSize,
+            @Value("${debate.pending.ttl-minutes:30}") long pendingTtlMinutes) {
+        this.pendingDebates = Caffeine.newBuilder()
+                .maximumSize(Math.max(1, pendingMaxSize))
+                .expireAfterWrite(Duration.ofMinutes(Math.max(1, pendingTtlMinutes)))
+                .build();
     }
 
     // ==================== SSE 水龙头管理 ====================
@@ -74,7 +95,7 @@ public class DebateOrchestrator {
      * 返回的 Flux（水管）交给 Controller → 前端 SSE 连接。
      */
     public Sinks.Many<DebateEvent> createSink(String tempId) {
-        Sinks.Many<DebateEvent> sink = Sinks.many().multicast().onBackpressureBuffer();
+        Sinks.Many<DebateEvent> sink = Sinks.many().unicast().onBackpressureBuffer();
         sinks.put(tempId, sink);
         return sink;
     }
@@ -100,7 +121,25 @@ public class DebateOrchestrator {
             return;
         }
 
-        CompletableFuture.runAsync(() -> runDebate(tempId, topic, totalRounds, sink));
+        try {
+            CompletableFuture.runAsync(
+                    () -> runDebate(tempId, topic, totalRounds, sink),
+                    debateTaskExecutor
+            ).exceptionally(error -> {
+                handleAsyncFailure(tempId, sink, error);
+                return null;
+            });
+        } catch (RejectedExecutionException e) {
+            // 队列已满时 runAsync 会在当前请求线程直接抛异常，这里转换成 SSE 可见错误。
+            handleAsyncFailure(tempId, sink, e);
+        }
+    }
+
+    private void handleAsyncFailure(String tempId, Sinks.Many<DebateEvent> sink, Throwable error) {
+        log.error("Failed to schedule debate: tempId={}", tempId, error);
+        sink.tryEmitNext(DebateEvent.error("当前辩论任务较多，请稍后重试"));
+        sink.tryEmitComplete();
+        debateMemoryStore.clearDebate(tempId);
     }
 
     /** 后台线程执行的辩论核心逻辑 */
@@ -161,6 +200,10 @@ public class DebateOrchestrator {
         } catch (Exception e) {
             log.error("Debate error for tempId: {}", tempId, e);
             sink.tryEmitNext(DebateEvent.error("辩论异常: " + e.getMessage()));
+        } finally {
+            // 本场模型调用已经结束，立即释放正反方上下文；待投票摘要由独立 TTL 缓存保存。
+            debateMemoryStore.clearDebate(tempId);
+            sink.tryEmitComplete();
         }
     }
 
@@ -294,7 +337,7 @@ public class DebateOrchestrator {
      * @return true 入库成功，false 找不到对应辩论（可能已过期或已投票）
      */
     public boolean voteAndSave(String tempId, String vote) {
-        PendingDebate pending = pendingDebates.remove(tempId);
+        PendingDebate pending = pendingDebates.asMap().remove(tempId);
         if (pending == null) {
             return false;
         }
@@ -306,20 +349,22 @@ public class DebateOrchestrator {
         record.setConSummary(pending.conSummary());
         record.setVote(vote);
 
-        int rows = debateRecordMapper.insert(record);
-        if (rows > 0) {
-            // 通知前端入库成功
-            Sinks.Many<DebateEvent> sink = sinks.get(tempId);
-            if (sink != null) {
-                sink.tryEmitNext(DebateEvent.saved(record.getId(), vote));
+        try {
+            int rows = debateRecordMapper.insert(record);
+            if (rows > 0) {
+                return true;
             }
-            return true;
+            pendingDebates.put(tempId, pending);
+            return false;
+        } catch (RuntimeException e) {
+            // 数据库瞬时异常时恢复待投票数据，允许用户重试。
+            pendingDebates.put(tempId, pending);
+            throw e;
         }
-        return false;
     }
 
     public boolean hasPending(String tempId) {
-        return pendingDebates.containsKey(tempId);
+        return pendingDebates.getIfPresent(tempId) != null;
     }
 
     // ==================== 历史记录 ====================

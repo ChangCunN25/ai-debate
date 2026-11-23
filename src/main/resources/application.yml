@@ -44,3 +44,16 @@ sensitive-word:
   enabled: true
   dict-location: classpath:sensitive-words/sensitive-words.txt
   block-message: "输入包含不当内容，请修改后重试"
+
+# 辩论运行时资源限制：均为 JVM 内部能力，本地无需安装 Redis 等额外组件
+debate:
+  memory:
+    max-size: ${DEBATE_MEMORY_MAX_SIZE:2000}
+    ttl-minutes: ${DEBATE_MEMORY_TTL_MINUTES:30}
+  pending:
+    max-size: ${DEBATE_PENDING_MAX_SIZE:1000}
+    ttl-minutes: ${DEBATE_PENDING_TTL_MINUTES:30}
+  async:
+    core-size: ${DEBATE_ASYNC_CORE_SIZE:2}
+    max-size: ${DEBATE_ASYNC_MAX_SIZE:8}
+    queue-capacity: ${DEBATE_ASYNC_QUEUE_CAPACITY:50}
